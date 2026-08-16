@@ -12,7 +12,9 @@ This document provides a comprehensive list of all available MCP tools for TrueN
 ### Storage Management
 - **query_pools** - Query storage pools with status and capacity
 - **query_datasets** - Query datasets with intelligent filtering and sorting
-  - Returns simplified, human-readable dataset information (~15 fields instead of 40+)
+  - Returns simplified, human-readable dataset information (~25 fields instead of 40+)
+  - Includes ZFS tuning properties: recordsize (filesystems), volblocksize (zvols), special_small_blocks, atime, sync
+  - Size properties are reported both human-readable (`128K`) and as a `_bytes` count
   - Filter by pool name, encryption status
   - Sort by space usage (default), available space, or name
   - Limit results for manageable responses (default: 50, configurable)

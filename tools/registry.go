@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -544,7 +545,7 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 	r.tools["query_datasets"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_datasets",
-			Description: "Query datasets with optional filtering and sorting. Returns simplified dataset information with capacity, encryption status, and usage details. Use 'limit' to control result size, 'order_by' to sort by size, and 'encrypted_only' to filter.",
+			Description: "Query datasets with optional filtering and sorting. Returns simplified dataset information with capacity, encryption status, usage details, and the ZFS performance-tuning properties (recordsize for filesystems, volblocksize for zvols, special_small_blocks, atime, sync). Size properties are reported both human-readable ('128K') and as a '_bytes' byte count. Use 'limit' to control result size, 'order_by' to sort by size, and 'encrypted_only' to filter.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -765,6 +766,58 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 			},
 		},
 		Handler: handleCreateDataset,
+	}
+
+	// Dataset property updates (write operation)
+	r.tools["update_dataset"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "update_dataset",
+			Description: "Change ZFS properties on an existing dataset: recordsize, special_small_blocks, atime, sync, compression, readonly. Reads the dataset first and reports a before/after for every property changed.\n\n**PERFORMANCE TUNING GUIDANCE:**\n\n- **recordsize** is the single biggest lever. Match it to the workload:\n  * Large sequential files (media, backups, video): 1M — fewer, larger blocks means less metadata and better streaming throughput\n  * Databases and app state (SQLite, MariaDB, Postgres): 16K — matches the engine's page size and avoids reading a 128K record to serve a 16K page\n  * Mixed or general-purpose file shares: 128K (the ZFS default) is usually right\n- **special_small_blocks** routes blocks at or below this size to a special vdev. It only helps if the pool actually has one. Note the interaction with recordsize: a dataset at recordsize=128K writes 128K blocks, so a 64K threshold never matches them and the data stays on the spinning vdevs. Lowering recordsize below the threshold is what moves a dataset onto the special vdev.\n- **atime=OFF** avoids a metadata write on every read. Correct for media and app data; leave ON only if something genuinely depends on access times.\n- **sync=DISABLED** trades durability for speed and risks losing recent writes on power loss. Do not suggest it without saying so plainly.\n\n**IMPORTANT — CHANGES ARE NOT RETROACTIVE:**\nrecordsize and special_small_blocks affect newly written blocks only. Existing data keeps its current block size until it is rewritten. To migrate existing data, rewrite it (stop the app and copy the file aside and back, or zfs send/recv). Always tell the user this rather than letting them expect an immediate change.\n\n**CONSTRAINTS:**\n- recordsize does not apply to zvols; volblocksize is fixed at creation\n- special_small_blocks cannot exceed the recordsize that will be in effect\n\n**BEFORE EXECUTING:**\n1. Use dry_run=true to preview the before/after\n2. Show the user which properties change and on which dataset\n3. Note that a special vdev must exist for special_small_blocks to do anything\n4. Get confirmation before executing — this is a WRITE operation",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Dataset path including pool (e.g., 'tank/apps/plex')",
+					},
+					"recordsize": map[string]interface{}{
+						"type":        "string",
+						"description": "Maximum block size for newly written data: 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M. Use 1M for large sequential media, 16K for databases. Filesystems only.",
+					},
+					"special_small_blocks": map[string]interface{}{
+						"type":        "string",
+						"description": "Blocks at or below this size go to the pool's special vdev: 0 (disabled) through 1M. Must not exceed recordsize. Requires a special vdev on the pool.",
+					},
+					"atime": map[string]interface{}{
+						"type":        "string",
+						"description": "Update access times on read: ON, OFF (better performance), or INHERIT",
+						"enum":        []string{"ON", "OFF", "INHERIT"},
+					},
+					"sync": map[string]interface{}{
+						"type":        "string",
+						"description": "Write synchronisation: STANDARD (default), ALWAYS (safest, slowest), DISABLED (fastest, risks recent writes on power loss), or INHERIT",
+						"enum":        []string{"STANDARD", "ALWAYS", "DISABLED", "INHERIT"},
+					},
+					"compression": map[string]interface{}{
+						"type":        "string",
+						"description": "Compression algorithm: LZ4 (recommended), ZSTD, GZIP, OFF, or INHERIT",
+						"enum":        []string{"LZ4", "ZSTD", "ZSTD-FAST", "GZIP", "GZIP-1", "GZIP-9", "LZJB", "ZLE", "OFF", "INHERIT"},
+					},
+					"readonly": map[string]interface{}{
+						"type":        "string",
+						"description": "Make the dataset read-only: ON, OFF, or INHERIT",
+						"enum":        []string{"ON", "OFF", "INHERIT"},
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview the before/after without executing (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		Handler: handleUpdateDataset,
 	}
 
 	// SMB share creation (write operation)
@@ -2123,6 +2176,48 @@ func simplifyDataset(ds map[string]interface{}) map[string]interface{} {
 		return nil
 	}
 
+	// Helper to extract a byte count from a property. recordsize and volblocksize
+	// parse to a number, special_small_block_size parses to a numeric string.
+	getBytes := func(prop interface{}) (float64, bool) {
+		switch val := getParsed(prop).(type) {
+		case float64:
+			return val, true
+		case string:
+			if bytes, err := strconv.ParseFloat(val, 64); err == nil {
+				return bytes, true
+			}
+		}
+		return 0, false
+	}
+
+	// Helper to normalize a switch-style property to a lowercase string. atime
+	// parses to a bool, sync parses to a string ("standard"/"always"/"disabled").
+	getSetting := func(prop interface{}) interface{} {
+		switch val := getParsed(prop).(type) {
+		case bool:
+			if val {
+				return "on"
+			}
+			return "off"
+		case string:
+			return strings.ToLower(val)
+		}
+		return nil
+	}
+
+	// Helper to record a size-valued property as both its human-readable form
+	// ("128K") and its byte count, so an LLM can compare values numerically
+	addSize := func(key string, prop interface{}) {
+		val := getValue(prop)
+		if val == nil {
+			return
+		}
+		summary[key] = val
+		if bytes, ok := getBytes(prop); ok {
+			summary[key+"_bytes"] = bytes
+		}
+	}
+
 	// Mountpoint (direct field, not nested)
 	if mp, ok := ds["mountpoint"].(string); ok && mp != "" {
 		summary["mountpoint"] = mp
@@ -2166,6 +2261,21 @@ func simplifyDataset(ds map[string]interface{}) map[string]interface{} {
 		if dedupStr, ok := dedup.(string); ok && dedupStr != "off" {
 			summary["deduplication"] = dedup
 		}
+	}
+
+	// Performance-tuning properties. These drive most tuning advice (block size vs.
+	// workload, metadata placement, write semantics), so they are always reported.
+	// recordsize is reported for filesystems, volblocksize for zvols.
+	addSize("recordsize", ds["recordsize"])
+	addSize("volblocksize", ds["volblocksize"])
+	// The API names this special_small_block_size; report it under the ZFS
+	// property name that users and documentation refer to.
+	addSize("special_small_blocks", ds["special_small_block_size"])
+	if atime := getSetting(ds["atime"]); atime != nil {
+		summary["atime"] = atime
+	}
+	if sync := getSetting(ds["sync"]); sync != nil {
+		summary["sync"] = sync
 	}
 
 	// Quotas (only if set)
