@@ -1596,7 +1596,7 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 	r.tools["get_app_config"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "get_app_config",
-			Description: "Retrieve the current user-specified configuration for an installed app. Returns the values object that can be modified and passed to update_app.",
+			Description: "Retrieve the current user-specified configuration for an installed app: the values object for a catalog app, or the Docker Compose configuration for a custom compose app. Modify it and pass it to update_app as values or custom_compose_config respectively.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -1615,7 +1615,7 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 	r.tools["update_app"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "update_app",
-			Description: "Update an installed app's configuration. Job-based; use tasks_get with returned task_id to track progress. Use get_app_config first to retrieve current config, then pass modified values. Supports dry_run to preview changes. This is a write operation that modifies the system.",
+			Description: "Update an installed app's configuration. Job-based; use tasks_get with returned task_id to track progress. Use get_app_config first to retrieve current config, then pass the modified copy: as values for a catalog app, or as custom_compose_config for a custom compose app (query_apps reports custom_app). Supports dry_run to preview changes. This is a write operation that modifies the system.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -1625,7 +1625,11 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 					},
 					"values": map[string]interface{}{
 						"type":        "object",
-						"description": "Updated configuration values. Use get_app_config to retrieve current values first. Storage must use host_path (not ix_volume).",
+						"description": "Catalog apps only. Updated configuration values. Use get_app_config to retrieve current values first. Storage must use host_path (not ix_volume).",
+					},
+					"custom_compose_config": map[string]interface{}{
+						"type":        "object",
+						"description": "Custom compose apps only. The complete Docker Compose configuration as an object (services, networks, volumes, ...). It replaces the current compose entirely, so start from get_app_config and keep everything that should remain.",
 					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
@@ -1633,7 +1637,7 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 						"default":     false,
 					},
 				},
-				"required": []string{"app_name", "values"},
+				"required": []string{"app_name"},
 			},
 		},
 		Handler: r.handleUpdateAppWithDryRun,
@@ -3855,6 +3859,7 @@ func handleQueryApps(client *truenas.Client, args map[string]interface{}) (strin
 			"state":             app["state"],
 			"version":           app["human_version"],
 			"upgrade_available": app["upgrade_available"],
+			"custom_app":        app["custom_app"],
 		}
 
 		// Include update info if available
@@ -4303,25 +4308,81 @@ func handleGetAppConfig(client *truenas.Client, args map[string]interface{}) (st
 	return string(formatted), nil
 }
 
-// handleUpdateApp performs the actual app.update API call
-func (r *Registry) handleUpdateApp(client *truenas.Client, args map[string]interface{}) (string, error) {
+// fetchApp reads a single installed app so an update can be shaped for its type.
+func fetchApp(client *truenas.Client, name string) (map[string]interface{}, error) {
+	result, err := client.Call("app.query", []interface{}{
+		[]interface{}{"name", "=", name},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query app: %w", err)
+	}
+
+	var apps []map[string]interface{}
+	if err := json.Unmarshal(result, &apps); err != nil {
+		return nil, fmt.Errorf("failed to parse app query: %w", err)
+	}
+	if len(apps) == 0 {
+		return nil, fmt.Errorf("app %s not found", name)
+	}
+	return apps[0], nil
+}
+
+// appUpdatePayload builds the app.update body for app, an app.query row. A
+// catalog app takes values; a custom app takes its whole compose and ignores values.
+func appUpdatePayload(app map[string]interface{}, args map[string]interface{}) (map[string]interface{}, error) {
+	name, _ := app["name"].(string)
+	values, hasValues := args["values"].(map[string]interface{})
+	compose, _ := args["custom_compose_config"].(map[string]interface{})
+
+	if custom, _ := app["custom_app"].(bool); custom {
+		if len(values) > 0 {
+			return nil, fmt.Errorf("%s is a custom compose app, which has no values: pass its complete compose as custom_compose_config (get_app_config returns the current one)", name)
+		}
+		if len(compose) == 0 {
+			return nil, fmt.Errorf("custom_compose_config is required for custom compose app %s and must be a non-empty object", name)
+		}
+		return map[string]interface{}{"custom_compose_config": compose}, nil
+	}
+
+	if len(compose) > 0 {
+		return nil, fmt.Errorf("%s is a catalog app, not a custom compose app: pass its settings as values, not custom_compose_config", name)
+	}
+	if !hasValues {
+		return nil, fmt.Errorf("values is required and must be an object")
+	}
+	if err := enforceHostPathStorage(values); err != nil {
+		return nil, fmt.Errorf("storage validation failed: %v", err)
+	}
+	return map[string]interface{}{"values": values}, nil
+}
+
+// prepareAppUpdate looks the app up and returns its name and app.update body.
+func prepareAppUpdate(client *truenas.Client, args map[string]interface{}) (string, map[string]interface{}, error) {
 	appName, ok := args["app_name"].(string)
 	if !ok || appName == "" {
-		return "", fmt.Errorf("app_name is required")
+		return "", nil, fmt.Errorf("app_name is required")
 	}
 
-	values, ok := args["values"].(map[string]interface{})
-	if !ok {
-		return "", fmt.Errorf("values is required and must be an object")
+	app, err := fetchApp(client, appName)
+	if err != nil {
+		return "", nil, err
 	}
 
-	if err := enforceHostPathStorage(values); err != nil {
-		return "", fmt.Errorf("storage validation failed: %v", err)
+	payload, err := appUpdatePayload(app, args)
+	if err != nil {
+		return "", nil, err
+	}
+	return appName, payload, nil
+}
+
+// handleUpdateApp performs the actual app.update API call
+func (r *Registry) handleUpdateApp(client *truenas.Client, args map[string]interface{}) (string, error) {
+	appName, payload, err := prepareAppUpdate(client, args)
+	if err != nil {
+		return "", err
 	}
 
-	result, err := client.Call("app.update", appName, map[string]interface{}{
-		"values": values,
-	})
+	result, err := client.Call("app.update", appName, payload)
 	if err != nil {
 		return "", fmt.Errorf("failed to update app: %w", err)
 	}
@@ -4365,18 +4426,9 @@ func (r *Registry) handleUpdateAppWithDryRun(client *truenas.Client, args map[st
 type updateAppDryRun struct{}
 
 func (u *updateAppDryRun) ExecuteDryRun(client *truenas.Client, args map[string]interface{}) (*DryRunResult, error) {
-	appName, ok := args["app_name"].(string)
-	if !ok || appName == "" {
-		return nil, fmt.Errorf("app_name is required")
-	}
-
-	values, ok := args["values"].(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("values is required and must be an object")
-	}
-
-	if err := enforceHostPathStorage(values); err != nil {
-		return nil, fmt.Errorf("storage validation failed: %v", err)
+	appName, payload, err := prepareAppUpdate(client, args)
+	if err != nil {
+		return nil, err
 	}
 
 	currentResult, err := client.Call("app.config", appName)
@@ -4385,6 +4437,19 @@ func (u *updateAppDryRun) ExecuteDryRun(client *truenas.Client, args map[string]
 	}
 	var currentConfig map[string]interface{}
 	json.Unmarshal(currentResult, &currentConfig)
+
+	description := "Apply new configuration values to app"
+	details := map[string]interface{}{"app_name": appName}
+	warnings := []string{
+		"App containers will be restarted to apply configuration changes.",
+	}
+	if compose, ok := payload["custom_compose_config"]; ok {
+		description = "Replace the app's compose configuration"
+		details["new_compose_config"] = compose
+		warnings = append(warnings, "custom_compose_config replaces the whole compose: services and settings left out of it are removed.")
+	} else {
+		details["new_values"] = payload["values"]
+	}
 
 	return &DryRunResult{
 		Tool: "update_app",
@@ -4395,18 +4460,13 @@ func (u *updateAppDryRun) ExecuteDryRun(client *truenas.Client, args map[string]
 		PlannedActions: []PlannedAction{
 			{
 				Step:        1,
-				Description: "Apply new configuration values to app",
+				Description: description,
 				Operation:   "update",
 				Target:      "app.update",
-				Details: map[string]interface{}{
-					"app_name":   appName,
-					"new_values": values,
-				},
+				Details:     details,
 			},
 		},
-		Warnings: []string{
-			"App containers will be restarted to apply configuration changes.",
-		},
+		Warnings:      warnings,
 		EstimatedTime: &EstimatedTime{MinSeconds: 10, MaxSeconds: 300, Note: "Depends on app restart time"},
 	}, nil
 }
