@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	truenasURL = flag.String("truenas-url", "", "TrueNAS hostname or WebSocket URL (e.g., 'truenas.local' or 'ws://10.0.0.1/websocket')")
+	truenasURL = flag.String("truenas-url", "", "TrueNAS hostname, host:port, or wss:// URL (e.g., 'truenas.local', '10.0.0.1:444', or 'wss://10.0.0.1:444/websocket'). Port defaults to 443; ws:// is rejected")
 	apiKey     = flag.String("api-key", "", "TrueNAS API key for middleware authentication")
 	insecure   = flag.Bool("insecure", false, "Disable TLS certificate verification (UNSAFE: allows man-in-the-middle attacks)")
 	tlsCA      = flag.String("tls-ca", "", "Path to a PEM certificate to trust (e.g., the TrueNAS self-signed certificate)")

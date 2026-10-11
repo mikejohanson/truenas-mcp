@@ -264,6 +264,8 @@ You should now be able to ask TrueNAS questions:
 
 - `--truenas-url` - TrueNAS hostname (required, or use `TRUENAS_URL` env var)
   - Examples: `truenas.local` or `192.168.0.31` (automatically uses `wss://` on port 443)
+  - If the middleware is not on port 443, append the port: `192.168.0.31:444`
+  - To control the endpoint path, pass a full URL, which is used exactly as given: `wss://192.168.0.31:444/websocket`
   - ⚠️ **Note**: `ws://` (unencrypted) is **not allowed** - TrueNAS will revoke API keys used over unencrypted connections
 - `--api-key` - TrueNAS API key for authentication (required, or use `TRUENAS_API_KEY` env var)
 - `--tls-ca` - Path to a PEM certificate to trust, e.g. the TrueNAS self-signed certificate (or use `TRUENAS_TLS_CA` env var)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -244,6 +245,10 @@ func (c *Client) failAllPending(err error) {
 	}
 }
 
+// defaultPort is the port TrueNAS serves the middleware on unless the
+// administrator has moved it.
+const defaultPort = "443"
+
 // buildConnectionURLs returns URLs to try in order
 func (c *Client) buildConnectionURLs() ([]string, error) {
 	// SECURITY: Reject ws:// URLs entirely - TrueNAS will revoke API keys used over unencrypted connections
@@ -257,13 +262,23 @@ func (c *Client) buildConnectionURLs() ([]string, error) {
 	}
 
 	// Otherwise, ONLY use wss:// (secure connection required for API key authentication)
-	hostname := c.endpoint
-	// Remove port if specified (we'll add the correct port)
-	if idx := strings.LastIndex(hostname, ":"); idx != -1 {
-		hostname = hostname[:idx]
-	}
+	return []string{fmt.Sprintf("wss://%s/websocket", hostWithPort(c.endpoint))}, nil
+}
 
-	return []string{fmt.Sprintf("wss://%s:443/websocket", hostname)}, nil
+// hostWithPort returns host:port, preserving a port the caller supplied and
+// defaulting to 443 when none was given.
+func hostWithPort(host string) string {
+	// SplitHostPort fails for a bare host ("nas.local") and for an IPv6 literal
+	// with or without brackets ("::1", "[::1]"); none has a port to preserve. A trailing
+	// colon ("nas.local:") parses cleanly but leaves the port empty.
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return net.JoinHostPort(strings.Trim(host, "[]"), defaultPort)
+	}
+	if port == "" {
+		return net.JoinHostPort(h, defaultPort)
+	}
+	return host
 }
 
 func (c *Client) Authenticate() error {
