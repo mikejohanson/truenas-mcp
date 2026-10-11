@@ -143,6 +143,23 @@ This document provides example natural language queries you can use with TrueNAS
 - "Create a dataset in the tank pool for my documents"
 - "I need a dataset with LZ4 compression for app storage"
 
+## Dataset Permissions
+
+- "Who has access to tank/shares/docs?"
+- "Make the media group the owner of tank/media, including everything inside it"
+- "Give alice read-only access to tank/shares/finance"
+- "Give the editors group modify access to tank/shares/projects and apply it to existing files"
+- "Remove bob's access to tank/shares/hr"
+
+## Users and Groups
+
+- "List the local users and which groups they're in"
+- "Who is in the editors group?"
+- "Create a group called media"
+- "Create a service account called svc-backup to own tank/backups"
+- "Add alice to the editors and media groups"
+- "Remove bob from the finance group"
+
 ## SMB Share Creation
 
 - "Create a new SMB share for my team"

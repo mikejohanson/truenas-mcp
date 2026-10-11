@@ -92,6 +92,33 @@ This document provides a comprehensive list of all available MCP tools for TrueN
   - Dry-run mode to preview before creating
   - Wizard-style guidance for SMB/NFS/iSCSI setup
 
+### Dataset Permissions
+- **get_dataset_permissions** - Show a dataset's owner, group, ACL type, and each user/group ACL entry
+  - NFS4 entries report ALLOW/DENY, access level (READ, MODIFY, FULL_CONTROL, TRAVERSE, or ADVANCED with the individual permissions) and inheritance
+  - POSIX1E entries report rwx permissions and whether they are default (inherited) entries
+- **set_dataset_owner** - Change the owning user and/or group of a dataset
+  - Checks that the user and group exist before running
+  - Optional recursive change, and traverse into child datasets
+  - Dry-run mode shows the owner before and after
+- **update_dataset_acl** - Grant or revoke a user's or group's access by editing the dataset ACL
+  - Works with NFS4 and POSIX1E ACLs
+  - `add` grants or changes access; `remove` revokes every entry for that user or group
+  - POSIX1E: default and MASK entries are created and recalculated automatically
+  - Optional recursive apply to existing files, with dry-run preview of entries added and removed
+
+### Users and Groups
+- **query_users** - List user accounts with primary group, supplementary groups, and SMB/locked/password flags
+  - Local, non-built-in accounts by default; optionally include directory-service and built-in accounts
+- **query_groups** - List groups with member usernames
+- **create_group** - Create a local group, with dry-run preview
+- **create_user** - Create a local user with password login disabled
+  - Can own datasets, appear in dataset ACLs, and belong to groups
+  - Never handles passwords: set one in the web UI to allow SMB login
+  - Uses an existing primary group or creates one named after the user
+- **update_group_membership** - Add a user to, or remove them from, local groups
+  - Preserves other memberships and previews the groups before and after
+  - Refuses built-in groups, directory-service accounts, and removing a user's primary group
+
 ### Share Management
 - **create_smb_share** - Create SMB shares for Windows/macOS file sharing
   - Interactive wizard walks through share configuration

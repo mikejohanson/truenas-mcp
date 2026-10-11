@@ -820,6 +820,292 @@ For IPA: {hostname: "ipa.example.com", domain: "example.com", ...}
 		Handler: handleUpdateDataset,
 	}
 
+	// Dataset permissions query
+	r.tools["get_dataset_permissions"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "get_dataset_permissions",
+			Description: "Show who owns a filesystem dataset and which users and groups its ACL grants access to. Returns the owning user and group, the ACL type (NFS4, POSIX1E, or DISABLED when acltype is OFF), whether the ACL is trivial (expressible as plain mode bits), and one summary per ACL entry. NFS4 entries report type (ALLOW/DENY), access (READ, MODIFY, FULL_CONTROL, TRAVERSE, or ADVANCED with the individual permissions) and inheritance. POSIX1E entries report rwx perms and whether the entry is a default entry inherited by new files. Call this before set_dataset_owner or update_dataset_acl.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Dataset path including pool (e.g., 'tank/shares/docs')",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		Handler: handleGetDatasetPermissions,
+	}
+
+	// Dataset ownership change (write operation)
+	r.tools["set_dataset_owner"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "set_dataset_owner",
+			Description: "Change the owning user and/or group of a filesystem dataset. The user and group must already exist (local or directory-service accounts) and are checked before anything runs. Runs as a middleware job and returns a task_id to track with tasks_get.\n\n**GUIDANCE:**\n- On NFS4 datasets, ownership alone rarely grants SMB access; users usually need an ACL entry (update_dataset_acl). The owner@ and group@ ACL entries follow whoever owns the dataset.\n- recursive=false changes only the dataset's root directory. recursive=true changes every file and directory beneath it, overwriting any per-file ownership, and is slow on large datasets.\n- traverse=true (requires recursive) also descends into child datasets. Leave it off unless the user explicitly wants children changed.\n\n**BEFORE EXECUTING:**\n1. Call get_dataset_permissions to show the current owner\n2. Use dry_run=true to preview the change\n3. Get confirmation — this is a WRITE operation, and a recursive change cannot be undone automatically",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Dataset path including pool (e.g., 'tank/shares/docs')",
+					},
+					"user": map[string]interface{}{
+						"type":        "string",
+						"description": "Username to set as owner. Omit to leave the owner unchanged.",
+					},
+					"group": map[string]interface{}{
+						"type":        "string",
+						"description": "Group name to set as owning group. Omit to leave the group unchanged.",
+					},
+					"recursive": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Apply to every file and directory beneath the dataset (default: false)",
+						"default":     false,
+					},
+					"traverse": map[string]interface{}{
+						"type":        "boolean",
+						"description": "With recursive, also descend into child datasets (default: false)",
+						"default":     false,
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview the change without executing (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		Handler: r.handleSetDatasetOwner,
+	}
+
+	// Dataset ACL entry change (write operation)
+	r.tools["update_dataset_acl"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "update_dataset_acl",
+			Description: "Grant or revoke a user's or group's access to a filesystem dataset by editing its ACL, the same read-modify-write the TrueNAS Edit ACL screen performs. Works with NFS4 and POSIX1E ACLs; datasets with acltype OFF have no ACL, so use set_dataset_owner instead. Runs as a middleware job and returns a task_id to track with tasks_get.\n\n**ACTIONS:**\n- add: grants the principal the given access. Existing entries for that principal, DENY entries included, are replaced, so add also changes an existing grant.\n  * NFS4: one ALLOW entry with the basic permission set, inherited by new files and directories\n  * POSIX1E: an access entry plus a default entry so new files inherit it; missing default and MASK entries are created and masks are recalculated\n- remove: deletes every entry for that principal. owner@/group@/everyone@ and USER_OBJ/GROUP_OBJ/OTHER are not principals and cannot be removed.\n\n**ACCESS LEVELS:**\n- READ: read and list (POSIX r-x)\n- MODIFY: read, write and delete, but not change permissions or ownership (POSIX rwx)\n- FULL_CONTROL: MODIFY plus changing permissions and ownership (POSIX rwx, same as MODIFY)\n- TRAVERSE: pass through directories only (POSIX --x)\n\n**RECURSION — IMPORTANT:**\n- recursive=false changes only the dataset root. Existing files and folders keep their current ACL; only newly created items inherit the change. If the user wants access to existing data, they need recursive=true.\n- recursive=true replaces the ACL on every file and directory beneath the dataset with the inherited form of the new ACL, discarding per-folder customizations. Slow on large datasets.\n- traverse=true (requires recursive) also descends into child datasets.\n\n**BEFORE EXECUTING:**\n1. Call get_dataset_permissions to show the current entries\n2. Use dry_run=true to preview the entries added and removed\n3. Say plainly whether existing files will be affected (recursive)\n4. Get confirmation — this is a WRITE operation",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Dataset path including pool (e.g., 'tank/shares/docs')",
+					},
+					"action": map[string]interface{}{
+						"type":        "string",
+						"description": "add (grant or change access) or remove (revoke all access for the principal)",
+						"enum":        []string{"add", "remove"},
+					},
+					"principal_type": map[string]interface{}{
+						"type":        "string",
+						"description": "Whether principal names a USER or a GROUP",
+						"enum":        []string{"USER", "GROUP"},
+					},
+					"principal": map[string]interface{}{
+						"type":        "string",
+						"description": "Username or group name to grant or revoke",
+					},
+					"access": map[string]interface{}{
+						"type":        "string",
+						"description": "Access level for action=add: READ, MODIFY, FULL_CONTROL, or TRAVERSE",
+						"enum":        []string{"READ", "MODIFY", "FULL_CONTROL", "TRAVERSE"},
+					},
+					"recursive": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Replace the ACL on every file and directory beneath the dataset (default: false)",
+						"default":     false,
+					},
+					"traverse": map[string]interface{}{
+						"type":        "boolean",
+						"description": "With recursive, also descend into child datasets (default: false)",
+						"default":     false,
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview the entries added and removed without executing (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"name", "action", "principal_type", "principal"},
+			},
+		},
+		Handler: r.handleUpdateDatasetACL,
+	}
+
+	// User query
+	r.tools["query_users"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "query_users",
+			Description: "List TrueNAS user accounts. By default returns local accounts that are not built-in; set local_only=false to include directory-service (AD/LDAP/IPA) users and include_builtin=true to include system accounts such as root. Returns username, uid, full name, primary group, supplementary group names, SMB/locked/password-disabled flags, home and shell. Use it to find valid principals for update_dataset_acl, set_dataset_owner and update_group_membership.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional: case-insensitive substring to match against the username",
+					},
+					"local_only": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Only local accounts, excluding directory-service users (default: true)",
+						"default":     true,
+					},
+					"include_builtin": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Include built-in system accounts (default: false)",
+						"default":     false,
+					},
+					"limit": map[string]interface{}{
+						"type":        "integer",
+						"description": "Maximum number of users to return (default: 100)",
+					},
+				},
+			},
+		},
+		Handler: handleQueryUsers,
+	}
+
+	// Group query
+	r.tools["query_groups"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "query_groups",
+			Description: "List TrueNAS groups with their member usernames. By default returns local groups that are not built-in; set local_only=false to include directory-service groups and include_builtin=true to include system groups such as builtin_administrators. Members include users whose primary group it is. Use it to find valid group principals for update_dataset_acl and set_dataset_owner.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional: case-insensitive substring to match against the group name",
+					},
+					"local_only": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Only local groups, excluding directory-service groups (default: true)",
+						"default":     true,
+					},
+					"include_builtin": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Include built-in system groups (default: false)",
+						"default":     false,
+					},
+					"limit": map[string]interface{}{
+						"type":        "integer",
+						"description": "Maximum number of groups to return (default: 100)",
+					},
+				},
+			},
+		},
+		Handler: handleQueryGroups,
+	}
+
+	// Group creation (write operation)
+	r.tools["create_group"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "create_group",
+			Description: "Create a local TrueNAS group, for example one that should own a dataset or be granted access in a dataset ACL. smb=true (the default) makes the group usable in SMB share and ACL mappings.\n\n**BEFORE EXECUTING:**\n1. Check with query_groups that the name is not already taken\n2. Use dry_run=true to preview\n3. Get confirmation — this is a WRITE operation",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Group name",
+					},
+					"gid": map[string]interface{}{
+						"type":        "integer",
+						"description": "Optional: numeric group id; omit to use the next free id",
+					},
+					"smb": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Make the group available to SMB (default: true)",
+						"default":     true,
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview without creating (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		Handler: handleCreateGroup,
+	}
+
+	// User creation (write operation)
+	r.tools["create_user"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "create_user",
+			Description: "Create a local TrueNAS user with password login disabled. These accounts can own datasets, be principals in dataset ACLs, and belong to groups, but cannot log in over SMB, SSH or the web UI: TrueNAS requires a password for SMB users, and this tool never handles passwords. To let the user log in over SMB, set a password in the TrueNAS web UI (Credentials → Users → Edit), where SMB access can then be enabled.\n\n**PRIMARY GROUP:**\n- Pass group to use an existing group as the primary group\n- Omit group to create a new group named after the user\n\n**BEFORE EXECUTING:**\n1. Check with query_users that the username is not already taken\n2. Use dry_run=true to preview\n3. Tell the user the account has no password and cannot log in until one is set in the web UI\n4. Get confirmation — this is a WRITE operation",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"username": map[string]interface{}{
+						"type":        "string",
+						"description": "Login name for the new user",
+					},
+					"full_name": map[string]interface{}{
+						"type":        "string",
+						"description": "Display name for the new user",
+					},
+					"uid": map[string]interface{}{
+						"type":        "integer",
+						"description": "Optional: numeric user id; omit to use the next free id",
+					},
+					"group": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional: existing group to use as the primary group; omit to create a group named after the user",
+					},
+					"groups": map[string]interface{}{
+						"type":        "array",
+						"items":       map[string]interface{}{"type": "string"},
+						"description": "Optional: supplementary local groups to join (built-in groups are refused)",
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview without creating (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"username", "full_name"},
+			},
+		},
+		Handler: handleCreateUser,
+	}
+
+	// Group membership change (write operation)
+	r.tools["update_group_membership"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "update_group_membership",
+			Description: "Add a local user to, or remove them from, one or more local groups. Reads the user's current groups and writes the full list back, so other memberships are preserved; groups the user is already in (or not in) are reported as unchanged. Refused: built-in groups such as builtin_administrators, directory-service groups, built-in or directory-service users, and removing a user's primary group.\n\n**BEFORE EXECUTING:**\n1. Call query_users to confirm the user's current groups\n2. Use dry_run=true to preview the groups before and after\n3. Get confirmation — this is a WRITE operation, and group membership can grant access to data",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"username": map[string]interface{}{
+						"type":        "string",
+						"description": "Local user whose group membership changes",
+					},
+					"action": map[string]interface{}{
+						"type":        "string",
+						"description": "add (join the groups) or remove (leave the groups)",
+						"enum":        []string{"add", "remove"},
+					},
+					"groups": map[string]interface{}{
+						"type":        "array",
+						"items":       map[string]interface{}{"type": "string"},
+						"description": "Local group names to join or leave",
+					},
+					"dry_run": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Preview the groups before and after without executing (default: false)",
+						"default":     false,
+					},
+				},
+				"required": []string{"username", "action", "groups"},
+			},
+		},
+		Handler: handleUpdateGroupMembership,
+	}
+
 	// SMB share creation (write operation)
 	r.tools["create_smb_share"] = Tool{
 		Definition: mcp.Tool{
