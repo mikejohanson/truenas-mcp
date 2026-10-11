@@ -163,7 +163,6 @@ func handleUpdateDataset(client *truenas.Client, args map[string]interface{}) (s
 
 	// recordsize applies to filesystems only. A zvol's volblocksize is fixed at
 	// creation and cannot be changed by an update.
-	effectiveRecordsize := propBytes(current["recordsize"])
 	if rs, ok := args["recordsize"].(string); ok && rs != "" {
 		if dsType == "VOLUME" {
 			return "", fmt.Errorf("recordsize does not apply to %s: it is a VOLUME, and volblocksize is fixed at creation", name)
@@ -175,7 +174,6 @@ func handleUpdateDataset(client *truenas.Client, args map[string]interface{}) (s
 		if b == 0 {
 			return "", fmt.Errorf("recordsize cannot be 0")
 		}
-		effectiveRecordsize = b
 		payload["recordsize"] = sizeName(b)
 		record("recordsize", propValue(current["recordsize"]), sizeName(b))
 	}
@@ -186,13 +184,6 @@ func handleUpdateDataset(client *truenas.Client, args map[string]interface{}) (s
 		b, err := parseBlockSize(ssb)
 		if err != nil {
 			return "", fmt.Errorf("special_small_blocks: %w", err)
-		}
-		// ZFS requires the threshold to be no larger than the record size that
-		// will be in effect once this update lands.
-		if effectiveRecordsize > 0 && b > effectiveRecordsize {
-			return "", fmt.Errorf(
-				"special_small_blocks (%s) cannot exceed recordsize (%s); set a larger recordsize in the same call or lower the threshold",
-				sizeName(b), sizeName(effectiveRecordsize))
 		}
 		payload["special_small_block_size"] = b
 		record("special_small_blocks", propValue(current["special_small_block_size"]), sizeName(b))
